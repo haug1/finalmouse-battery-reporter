@@ -7,11 +7,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
-// Sends a command to the mouse requesting it to report battery status on the specified interval.
-static const int BATTERY_POLL_INTERVAL = 60000;
+static const int BATTERY_POLL_INTERVAL_MS = 60000;
+static const int RECONNECT_DELAY_SECONDS = 10;
 
 // Relative path under $HOME when FMBR_OUTPUT_FILE is unset.
 static const char* BATTERY_OUTPUT_FILEPATH_DEFAULT = ".cache/finalmouse/battery";
@@ -225,41 +225,44 @@ int write_battery_percent_to_file(int percent) {
     return 0;
 }
 
-int send_hid_packet(hid_device* handle, uint8_t b0, uint8_t b1, uint8_t b2) {
-    unsigned char packet[65] = {0};
-    packet[0] = 0x00;
-    packet[1] = b0;
-    packet[2] = b1;
-    packet[3] = b2;
+static uint64_t current_millis(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
 
-    int res = hid_write(handle, packet, sizeof(packet));
-    if (res < 0) {
-        fprintf(stderr, "HID write failed: %ls\n", hid_error(handle));
-        return -1;
+static void report_battery(hid_device* handle) {
+    // ULX report ID 4 with a read-all-settings request, including battery voltage.
+    static const unsigned char request_all_settings[64] = {0x04, 0x02, 0xe0};
+    uint64_t next_poll = 0;
+    unsigned char buf[65];
+
+    while (keep_running) {
+        uint64_t now = current_millis();
+        if (now >= next_poll) {
+            int sent = hid_write(handle, request_all_settings, sizeof(request_all_settings));
+            if (sent != (int)sizeof(request_all_settings)) {
+                fprintf(stderr, "Unable to request battery status: %ls\n", hid_error(handle));
+                return;
+            }
+            next_poll = now + BATTERY_POLL_INTERVAL_MS;
+        }
+
+        int res = hid_read_timeout(handle, buf, sizeof(buf), 500);
+        if (res < 0) {
+            if (keep_running) {
+                fprintf(stderr, "Unable to read receiver: %ls\n", hid_error(handle));
+            }
+            return;
+        }
+        if (res > 0 && buf[0] == 5 && buf[1] == 4 && buf[2] == 5) {
+            int mv = (buf[5] << 8) | buf[4];
+            write_battery_percent_to_file(voltage_to_percent(mv));
+        }
     }
-
-    return 0;
 }
 
-int trigger_battery_status(hid_device* handle) {
-    send_hid_packet(handle, 4, 2, 149);
-    usleep(10);
-    send_hid_packet(handle, 4, 2, 224);
-    send_hid_packet(handle, 2, 2, 138);
-    return 0;
-}
-
-uint64_t current_millis() {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return (uint64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
-}
-
-hid_device* init_hid_device() {
-    return hid_open(0x361d, 0x0100, NULL);
-}
-
-int main() {
+int main(void) {
     if (hid_init()) {
         return 1;
     }
@@ -268,50 +271,19 @@ int main() {
     signal(SIGTERM, handle_signal);
     signal(SIGHUP, handle_signal);
 
-    hid_device* handle = init_hid_device();
-    if (!handle) {
-        fprintf(stderr, "Unable to open device\n");
-        return 1;
-    }
-
-    fprintf(stderr, "finalmouse_battery_reporter: listening for battery status reports\n");
-
-    uint64_t last_trigger = 0;
-    unsigned char buf[65];
-
     while (keep_running) {
-        uint64_t now = current_millis();
-        if (now - last_trigger >= BATTERY_POLL_INTERVAL) {
-            trigger_battery_status(handle);
-            last_trigger = now;
+        hid_device* handle = hid_open(0x361d, 0x0100, NULL);
+        if (!handle) {
+            fprintf(stderr, "Unable to open receiver, retrying in %d seconds\n", RECONNECT_DELAY_SECONDS);
+            sleep(RECONNECT_DELAY_SECONDS);
+            continue;
         }
 
-        int res = hid_read_timeout(handle, buf, sizeof(buf), 500);
-        if (res > 0) {
-            if (buf[0] == 5 && buf[1] == 4 && buf[2] == 5) {
-                int mv = (buf[5] << 8) | buf[4];
-                int pct = voltage_to_percent(mv);
-                write_battery_percent_to_file(pct);
-            }
-        } else if (res < 0) {
-            fprintf(stderr, "Read error\n");
-            do {
-                if (!keep_running) {
-                    break;
-                }
-
-                handle = init_hid_device();
-                if (!handle) {
-                    fprintf(stderr, "Unable to open HID device, attempt again in 10 sec\n");
-                }
-                sleep(10);
-            } while (!handle);
-        }
-
-        usleep(1000);
+        fprintf(stderr, "Listening for battery status reports\n");
+        report_battery(handle);
+        hid_close(handle);
     }
 
-    hid_close(handle);
     hid_exit();
     return 0;
 }
