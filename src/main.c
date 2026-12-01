@@ -12,6 +12,8 @@
 
 static const int BATTERY_POLL_INTERVAL_MS = 60000;
 static const int RECONNECT_DELAY_SECONDS = 10;
+static const int MAX_UNANSWERED_POLLS = 3;
+static const int BATTERY_REPLY_TIMEOUT_MS = 1000;
 
 // Relative path under $HOME when FMBR_OUTPUT_FILE is unset.
 static const char* BATTERY_OUTPUT_FILEPATH_DEFAULT = ".cache/finalmouse/battery";
@@ -46,6 +48,21 @@ const char* resolved_output_filepath() {
         snprintf(resolved, sizeof(resolved), "/tmp/finalmouse-battery");
     }
     return resolved;
+}
+
+static void clear_battery_cache(void) {
+    char path[PATH_MAX];
+    struct stat st;
+    // Preserve symlinks to the cache and special output files such as FIFOs.
+    if (!realpath(resolved_output_filepath(), path) || stat(path, &st) < 0) {
+        if (errno != ENOENT) {
+            perror("Unable to locate battery cache");
+        }
+        return;
+    }
+    if (S_ISREG(st.st_mode) && unlink(path) < 0 && errno != ENOENT) {
+        perror("Unable to clear battery cache");
+    }
 }
 
 int ensure_parent_dir_exists(const char* filepath) {
@@ -235,10 +252,16 @@ static void report_battery(hid_device* handle) {
     // ULX report ID 4 with a read-all-settings request, including battery voltage.
     static const unsigned char request_all_settings[64] = {0x04, 0x02, 0xe0};
     uint64_t next_poll = 0;
+    uint64_t reply_deadline = 0;
+    int unanswered_polls = 0;
     unsigned char buf[65];
 
     while (keep_running) {
         uint64_t now = current_millis();
+        if (unanswered_polls >= MAX_UNANSWERED_POLLS && now >= reply_deadline) {
+            clear_battery_cache();
+            unanswered_polls = 0;
+        }
         if (now >= next_poll) {
             int sent = hid_write(handle, request_all_settings, sizeof(request_all_settings));
             if (sent != (int)sizeof(request_all_settings)) {
@@ -246,6 +269,8 @@ static void report_battery(hid_device* handle) {
                 return;
             }
             next_poll = now + BATTERY_POLL_INTERVAL_MS;
+            reply_deadline = now + BATTERY_REPLY_TIMEOUT_MS;
+            unanswered_polls++;
         }
 
         int res = hid_read_timeout(handle, buf, sizeof(buf), 500);
@@ -255,14 +280,23 @@ static void report_battery(hid_device* handle) {
             }
             return;
         }
-        if (res > 0 && buf[0] == 5 && buf[1] == 4 && buf[2] == 5) {
-            int mv = (buf[5] << 8) | buf[4];
-            write_battery_percent_to_file(voltage_to_percent(mv));
+        // VBAT input report: report ID, body length, command, payload length, millivolts (LE).
+        if (res < 6 || buf[0] != 5 || buf[1] != 4 || buf[2] != 5 || buf[3] != 2) {
+            continue;
         }
+
+        int mv = (buf[5] << 8) | buf[4];
+        if (mv == 0 || mv == UINT16_MAX) {
+            clear_battery_cache();
+            continue;
+        }
+        unanswered_polls = 0;
+        write_battery_percent_to_file(voltage_to_percent(mv));
     }
 }
 
 int main(void) {
+    clear_battery_cache();
     if (hid_init()) {
         return 1;
     }
@@ -282,6 +316,7 @@ int main(void) {
         fprintf(stderr, "Listening for battery status reports\n");
         report_battery(handle);
         hid_close(handle);
+        clear_battery_cache();
     }
 
     hid_exit();

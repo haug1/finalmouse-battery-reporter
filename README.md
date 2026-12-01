@@ -42,6 +42,12 @@ Default output file written by the service:
 
 - `~/.cache/finalmouse/battery`
 
+The file contains the latest valid reading. The reporter requests one on connection
+and every 60 seconds. It removes the cache at startup, on disconnect or shutdown,
+when the receiver reports an unknown voltage, and after three consecutive polls
+without a valid reading. The next valid report recreates the file in the selected
+format.
+
 ## Service management
 
 ```bash
